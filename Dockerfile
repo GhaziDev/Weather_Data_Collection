@@ -1,7 +1,15 @@
-FROM alpine AS base
-RUN apk update && apk add postgresql postgresql-contrib && apk add python3
+FROM python:3.12-slim AS base
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        gcc \
+        libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-FROM base AS server
+WORKDIR /app
 
-RUN echo "Image established"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+CMD ["python", "main.py"]

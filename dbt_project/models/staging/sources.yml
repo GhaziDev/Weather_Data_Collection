@@ -1,0 +1,16 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: Raw weather records loaded directly from API extractors
+    tables:
+      - name: weather_raw
+        description: One row per API call per location
+        columns:
+          - name: id
+            tests: [not_null, unique]
+          - name: source
+            tests: [not_null]
+          - name: observed_at
+            tests: [not_null]

@@ -1,82 +1,95 @@
-import requests
-from dotenv import load_dotenv
-import json
-import asyncio
-from os import getenv
-from kafka import KafkaConsumer,KafkaProducer
-from kafka.errors import KafkaError
-import ast
+import logging
+import subprocess
+import sys
+from typing import List
+
+import config
+from extractors.base import WeatherRecord
+from extractors.open_meteo import OpenMeteoExtractor
+from extractors.openweathermap import OpenWeatherMapExtractor
+from extractors.weatherapi import WeatherAPIExtractor
+from loaders.redshift import load_records
+from exporters.s3 import export_to_s3
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-8s %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger(__name__)
 
 
-load_dotenv()
-api:str = getenv("API")
-producer = KafkaProducer(bootstrap_servers=['localhost:9092'], value_serializer=lambda v: json.dumps(v).encode("utf-8"))
-consumer = KafkaConsumer('weather-data',auto_offset_reset='earliest',consumer_timeout_ms=3000,
-    enable_auto_commit=True,value_deserializer=lambda v: json.loads(v.decode('utf-8')),
-                         bootstrap_servers=['localhost:9092'])
-
-data = []
-'''
-there are data I need to supply to fetch weather stats
-
-
-'''
+def _build_extractors():
+    extractors = [OpenMeteoExtractor()]
+    if config.OPENWEATHERMAP_API_KEY:
+        extractors.append(OpenWeatherMapExtractor(config.OPENWEATHERMAP_API_KEY))
+    else:
+        log.warning("OPENWEATHERMAP_API_KEY not set — skipping OpenWeatherMap")
+    if config.WEATHERAPI_KEY:
+        extractors.append(WeatherAPIExtractor(config.WEATHERAPI_KEY))
+    else:
+        log.warning("WEATHERAPI_KEY not set — skipping WeatherAPI")
+    return extractors
 
 
-def construct_api(api, **kwargs):
-
-    for i in kwargs:
-        try:
-            api+=f"{i}={kwargs[i]}&"
-        except:
-            continue
-    return api[0:-1]
-
-
-def collect_weather_data(api):
-    try:
-        response = requests.get(api)
-        producer.send('weather-data',value=response.json())
-        producer.flush() # clear data buffer
-        print("producer flushed the buffer")
-        
-    except KafkaError as error:
-        print(error)
-        raise Exception("Fetching failed")
+def extract_all() -> List[WeatherRecord]:
+    extractors = _build_extractors()
+    records: List[WeatherRecord] = []
+    for location in config.LOCATIONS:
+        for extractor in extractors:
+            name = type(extractor).__name__
+            try:
+                batch = extractor.extract(
+                    lat=location["lat"],
+                    lon=location["lon"],
+                    location_name=location["name"],
+                )
+                log.info("%s → %s: %d record(s)", name, location["name"], len(batch))
+                records.extend(batch)
+            except Exception as exc:
+                log.error("%s failed for %s: %s", name, location["name"], exc)
+    return records
 
 
-def consume_weather_data():
-    print("is it reaching here")
-    for message in consumer:
-        #print(message.value)
-        #transform data then
-        data.append({'time':message.value['hourly']['time'],'temperature':message.value['hourly']['temperature_2m']})
-    #return data
-        
-def load_data():
+def run_dbt() -> None:
+    result = subprocess.run(
+        [
+            "dbt", "run",
+            "--project-dir", config.DBT_PROJECT_DIR,
+            "--profiles-dir", config.DBT_PROFILES_DIR,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.stdout:
+        log.info("dbt stdout:\n%s", result.stdout.strip())
+    if result.returncode != 0:
+        log.error("dbt stderr:\n%s", result.stderr.strip())
+        raise RuntimeError("dbt transformation failed")
+    log.info("dbt run completed")
 
-    #then load here
 
-    with open('newfile','w') as file_:
-        file_.write(f"{data[0]['time'][0]}, {data[0]['temperature'][0]}\n")
+def main() -> None:
+    log.info("=== Weather ETL — Start ===")
+
+    # 1. Extract from all API sources
+    records = extract_all()
+    if not records:
+        log.error("No records extracted — aborting")
+        sys.exit(1)
+    log.info("Total records extracted: %d", len(records))
+
+    # 2. Load raw data into Redshift
+    load_records(records)
+
+    # 3. Transform inside Redshift via dbt
+    run_dbt()
+
+    # 4. Export transformed Parquet file to S3
+    export_to_s3()
+
+    log.info("=== Weather ETL — Complete ===")
 
 
-
-DEFAULT_PARAMS = {
-    "latitude": -36.8485,
-    "longitude": 174.7633,
-    "current": "temperature_2m,relative_humidity_2m,wind_speed_10m",
-    "hourly": "temperature_2m,precipitation,wind_speed_10m",
-    "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
-    "timezone": "auto",
-}
-
-api = construct_api(api,**DEFAULT_PARAMS)
-collect_weather_data(api)
-consume_weather_data()
-#print(data)
-
-load_data()
-
-# map hour to temprature and perciptions, keep temperature in celicius.
-
+if __name__ == "__main__":
+    main()
